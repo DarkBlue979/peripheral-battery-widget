@@ -70,6 +70,9 @@ namespace PeripheralBatteryWidget
         public const int WM_WINDOWPOSCHANGING = 0x0046;
         public const int WM_DEVICECHANGE = 0x0219;
         public const int WM_POWERBROADCAST = 0x0218;
+        public const int WM_SETTINGCHANGE = 0x001A;
+        public const int SPI_SETDESKWALLPAPER = 0x0014;
+        public const uint SPI_GETDESKWALLPAPER = 0x0073;
         public const int DBT_DEVNODES_CHANGED = 0x0007;
         public const int DBT_DEVICEARRIVAL = 0x8000;
         public const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
@@ -173,6 +176,7 @@ namespace PeripheralBatteryWidget
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] public static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
         public static IntPtr SetOwner(IntPtr hWnd, IntPtr owner)
@@ -1067,6 +1071,75 @@ namespace PeripheralBatteryWidget
             catch { }
             return true;
         }
+
+        // Sample actual desktop wallpaper luminance behind the given screen rectangle.
+        // Returns true when bright/white text should be used (dark or mid-tone wallpaper),
+        // and false only for genuinely bright/light wallpapers (Lum >= 182).
+        public bool ResolveIsDarkBehindRect(Rectangle screenRect)
+        {
+            try
+            {
+                string wpPath = null;
+                try
+                {
+                    StringBuilder sb = new StringBuilder(1024);
+                    if (Native.SystemParametersInfo(Native.SPI_GETDESKWALLPAPER, (uint)sb.Capacity, sb, 0))
+                        wpPath = sb.ToString().Trim();
+                }
+                catch { }
+                if (string.IsNullOrEmpty(wpPath) || !File.Exists(wpPath))
+                {
+                    string trans = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "Windows", "Themes", "TranscodedWallpaper");
+                    if (File.Exists(trans)) wpPath = trans;
+                }
+                if (string.IsNullOrEmpty(wpPath) || !File.Exists(wpPath))
+                    return ResolveSystemIsDark();
+
+                byte[] bytes = File.ReadAllBytes(wpPath);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                using (Image img = Image.FromStream(ms))
+                using (Bitmap bmp = new Bitmap(img))
+                {
+                    Screen scr = Screen.FromRectangle(screenRect);
+                    Rectangle b = scr.Bounds;
+                    if (b.Width <= 0 || b.Height <= 0 || bmp.Width <= 0 || bmp.Height <= 0)
+                        return ResolveSystemIsDark();
+
+                    // Compute Fill (cover) crop mapping — Windows 10/11 default WallpaperStyle=10
+                    double scaleX = (double)bmp.Width / b.Width;
+                    double scaleY = (double)bmp.Height / b.Height;
+                    double scale = Math.Min(scaleX, scaleY);
+                    double cropW = b.Width * scale;
+                    double cropH = b.Height * scale;
+                    double offX = (bmp.Width - cropW) * 0.5;
+                    double offY = (bmp.Height - cropH) * 0.5;
+
+                    int x0 = Math.Max(0, (int)Math.Floor(offX + (screenRect.Left - b.Left) * scale));
+                    int y0 = Math.Max(0, (int)Math.Floor(offY + (screenRect.Top - b.Top) * scale));
+                    int x1 = Math.Min(bmp.Width - 1, (int)Math.Ceiling(offX + (screenRect.Right - b.Left) * scale));
+                    int y1 = Math.Min(bmp.Height - 1, (int)Math.Ceiling(offY + (screenRect.Bottom - b.Top) * scale));
+                    if (x1 <= x0 || y1 <= y0) return ResolveSystemIsDark();
+
+                    int stepX = Math.Max(1, (x1 - x0) / 14);
+                    int stepY = Math.Max(1, (y1 - y0) / 14);
+                    double lumSum = 0.0;
+                    int count = 0;
+                    for (int y = y0; y <= y1; y += stepY)
+                    {
+                        for (int x = x0; x <= x1; x += stepX)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            lumSum += 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+                            count++;
+                        }
+                    }
+                    if (count == 0) return ResolveSystemIsDark();
+                    double avgLum = lumSum / count;
+                    return avgLum < 182.0;
+                }
+            }
+            catch { return ResolveSystemIsDark(); }
+        }
     }
 
     static class BatteryHistory
@@ -1356,9 +1429,10 @@ namespace PeripheralBatteryWidget
             return fallback;
         }
 
-        public static Bitmap Render(List<BatteryItem> items, bool dark, ColorTheme theme, float scale, int hoverIndex, bool refreshing, Dictionary<string, AnimState> anims, string backId, float backReveal, out List<RectangleF> cellRects)
+        public static Bitmap Render(List<BatteryItem> items, bool dark, ColorTheme theme, float scale, int hoverIndex, bool refreshing, Dictionary<string, AnimState> anims, string backId, float backReveal, out List<RectangleF> cellRects, out List<RectangleF> nameRects)
         {
             cellRects = new List<RectangleF>();
+            nameRects = new List<RectangleF>();
 
             int count = Math.Max(1, items.Count);
             int cols = Math.Min(MaxPerRow, count);
@@ -1423,9 +1497,9 @@ namespace PeripheralBatteryWidget
                         double ripple = stAnim != null ? stAnim.RippleProgress : 0.0;
                         double boost = stAnim != null ? stAnim.StrokeBoost : 0.0;
 
-                        // Invisible hit region (alpha 2/255) so dragging & double-clicking anywhere in cell works cleanly
+                        // Invisible hit region (alpha 2/255) covering ring AND widened name label band so hover events never drop
                         using (SolidBrush hit = new SolidBrush(Color.FromArgb(2, 0, 0, 0)))
-                            gr.FillRectangle(hit, cell.X * ss, cell.Y * ss, cell.Width * ss, cell.Height * ss);
+                            gr.FillRectangle(hit, (cell.X - 4f) * ss, cell.Y * ss, (cell.Width + 8f) * ss, (cell.Height + 2f * scale) * ss);
 
                         float rx = (float)Math.Round(cell.X + (cell.Width - ringPx) * 0.5f) * ss;
                         float ry = (float)Math.Round(cell.Y + 2f * scale) * ss;
@@ -1456,10 +1530,10 @@ namespace PeripheralBatteryWidget
                         // Whisper-soft translucent full 360° track (fades in smoothly during raindrop reveal)
                         if (trackA > 0.01)
                         {
-                            Color trk = dark ? Color.FromArgb((int)(46 * trackA), 255, 255, 255) : Color.FromArgb((int)(36 * trackA), 15, 23, 42);
-                            Color trkSh = dark ? Color.FromArgb((int)(52 * trackA), 0, 0, 0) : Color.FromArgb((int)(34 * trackA), 255, 255, 255);
-                            using (Pen tsp = new Pen(trkSh, st + 1.0f * ss))
-                                gr.DrawEllipse(tsp, rr.X, rr.Y + 1.0f * ss, rr.Width, rr.Height);
+                            Color trk = dark ? Color.FromArgb((int)(54 * trackA), 255, 255, 255) : Color.FromArgb((int)(42 * trackA), 15, 23, 42);
+                            Color trkSh = dark ? Color.FromArgb((int)(28 * trackA), 0, 0, 0) : Color.FromArgb((int)(20 * trackA), 255, 255, 255);
+                            using (Pen tsp = new Pen(trkSh, st + 0.4f * ss))
+                                gr.DrawEllipse(tsp, rr.X, rr.Y + 0.5f * ss, rr.Width, rr.Height);
                             using (Pen tp = new Pen(trk, st))
                                 gr.DrawEllipse(tp, rr);
                         }
@@ -1750,9 +1824,9 @@ namespace PeripheralBatteryWidget
                                 }
                                 else
                                 {
-                                    int glowA = isHover ? 56 : (dark ? 40 : 26);
-                                    if (boost > 0.01) glowA = Math.Min(110, glowA + (int)(boost * 80));
-                                    using (Pen gl = new Pen(Color.FromArgb(glowA, c1.R, c1.G, c1.B), st + 3.6f * ss)
+                                    int glowA = isHover ? 42 : (dark ? 26 : 18);
+                                    if (boost > 0.01) glowA = Math.Min(90, glowA + (int)(boost * 65));
+                                    using (Pen gl = new Pen(Color.FromArgb(glowA, c1.R, c1.G, c1.B), st + 2.6f * ss)
                                     { StartCap = LineCap.Round, EndCap = LineCap.Round })
                                         gr.DrawArc(gl, rr, StartDeg, sweep);
                                 }
@@ -1808,13 +1882,14 @@ namespace PeripheralBatteryWidget
                     g.TextRenderingHint = TextRenderingHint.AntiAlias;
                     g.TextContrast = 0;
 
-                    Color txtPrimary = dark ? Color.FromArgb(248, 250, 252) : Color.FromArgb(15, 23, 42);
-                    Color txtName = dark ? Color.FromArgb(220, 228, 240) : Color.FromArgb(44, 54, 72);
-                    Color txtShadow = dark ? Color.FromArgb(128, 0, 0, 0) : Color.FromArgb(100, 255, 255, 255);
+                    Color txtPrimary = dark ? Color.FromArgb(250, 252, 255) : Color.FromArgb(15, 23, 42);
+                    Color txtName = dark ? Color.FromArgb(238, 243, 250) : Color.FromArgb(24, 32, 46);
+                    Color txtShadow = dark ? Color.FromArgb(115, 0, 0, 0) : Color.FromArgb(105, 255, 255, 255);
+                    Color txtHalo = dark ? Color.FromArgb(34, 0, 0, 0) : Color.FromArgb(36, 255, 255, 255);
 
                     float fNumPx = (float)Math.Round(RingDip * 0.36f * scale);
                     float fNum100Px = (float)Math.Round(RingDip * 0.30f * scale);
-                    float fNamePx = (float)Math.Round(10.0f * scale);
+                    float fNamePx = (float)Math.Round(10.2f * scale);
 
                     StringFormat sfCenter = new StringFormat
                     {
@@ -1826,23 +1901,25 @@ namespace PeripheralBatteryWidget
 
                     FontStyle numStyle = NumUsesPrivate ? FontStyle.Regular :
                         (NumFamily.Name.Equals("Bahnschrift", StringComparison.OrdinalIgnoreCase) ? FontStyle.Regular : FontStyle.Bold);
+                    FontFamily nameFam = LabelFamily;
+                    FontStyle nameStyle = FontStyle.Regular;
 
                     using (Font fNum = new Font(NumFamily, fNumPx, numStyle, GraphicsUnit.Pixel))
                     using (Font fNum100 = new Font(NumFamily, fNum100Px, numStyle, GraphicsUnit.Pixel))
-                    using (Font fName = new Font(LabelFamily, fNamePx, FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (Font fName = new Font(nameFam, fNamePx, nameStyle, GraphicsUnit.Pixel))
                     using (SolidBrush shb = new SolidBrush(txtShadow))
+                    using (SolidBrush hlb = new SolidBrush(txtHalo))
                     using (SolidBrush pmb = new SolidBrush(txtPrimary))
                     using (SolidBrush nmb = new SolidBrush(txtName))
-                    using (SolidBrush offb = new SolidBrush(Color.FromArgb(185, txtName.R, txtName.G, txtName.B)))
                     {
                         if (items.Count == 0)
                         {
                             int rx = (int)Math.Round((outW - ringPx) * 0.5f);
                             int ry = (int)Math.Round(padPx + 2f * scale);
                             Rectangle rRect = new Rectangle(rx, ry, (int)ringPx, (int)ringPx);
-                            DrawCrispText(g, "--", fNum, pmb, shb, rRect, sfCenter);
-                            Rectangle nmRect = new Rectangle(2, (int)(ry + ringPx + Math.Round(5.5f * scale)), outW - 4, (int)Math.Round(16f * scale));
-                            DrawCrispText(g, "无外设", fName, nmb, shb, nmRect, sfCenter);
+                            DrawCrispText(g, "--", fNum, pmb, shb, hlb, rRect, sfCenter);
+                            Rectangle nmRect = new Rectangle(2, (int)(ry + ringPx + Math.Round(5.0f * scale)), outW - 4, (int)Math.Round(17f * scale));
+                            DrawCrispText(g, "无外设", fName, nmb, shb, hlb, nmRect, sfCenter);
                         }
                         else
                         {
@@ -1853,6 +1930,11 @@ namespace PeripheralBatteryWidget
                                 int rx = (int)Math.Round(cell.X + (cell.Width - ringPx) * 0.5f);
                                 int ry = (int)Math.Round(cell.Y + 2f * scale);
                                 Rectangle rr = new Rectangle(rx, ry + (int)Math.Round(0.5f * scale), (int)ringPx, (int)ringPx);
+
+                                // Record generous hover target covering the device name directly underneath the ring
+                                float nameHitTop = ry + ringPx + 1.5f * scale;
+                                float nameHitBot = cell.Bottom + 2.0f * scale;
+                                nameRects.Add(new RectangleF(cell.X - 4f, nameHitTop, cell.Width + 8f, Math.Max(14f * scale, nameHitBot - nameHitTop)));
 
                                 int dispInt = item.Percent;
                                 AnimState stAnim = null;
@@ -1865,7 +1947,7 @@ namespace PeripheralBatteryWidget
 
                                 Color[] pal = GetGradientPalette(dispInt, item.IsCharging, dark, theme);
                                 Color numCol = item.IsOffline
-                                    ? (dark ? Color.FromArgb(190, 200, 215) : Color.FromArgb(100, 112, 130))
+                                    ? (dark ? Color.FromArgb(212, 222, 236) : Color.FromArgb(55, 65, 81))
                                     : (item.IsCharging ? (dark ? pal[1] : pal[0]) : txtPrimary);
 
                                 float reveal = (backId != null && item.Id == backId) ? Math.Max(0f, Math.Min(1f, backReveal)) : 0f;
@@ -1873,42 +1955,47 @@ namespace PeripheralBatteryWidget
                                 {
                                     int aFg = (int)Math.Round(255 * numA * (1f - reveal));
                                     int aSh = (int)Math.Round(txtShadow.A * numA * (1f - reveal));
+                                    int aHl = (int)Math.Round(txtHalo.A * numA * (1f - reveal));
                                     using (SolidBrush nb = new SolidBrush(Color.FromArgb(aFg, numCol.R, numCol.G, numCol.B)))
                                     using (SolidBrush nsh = new SolidBrush(Color.FromArgb(aSh, txtShadow.R, txtShadow.G, txtShadow.B)))
+                                    using (SolidBrush nhl = new SolidBrush(Color.FromArgb(aHl, txtHalo.R, txtHalo.G, txtHalo.B)))
                                     {
                                         Font nf = dispInt >= 100 ? fNum100 : fNum;
-                                        DrawCrispText(g, dispInt.ToString(), nf, nb, nsh, rr, sfCenter);
+                                        DrawCrispText(g, dispInt.ToString(), nf, nb, nsh, nhl, rr, sfCenter);
                                     }
                                 }
                                 if (numA > 0.01 && reveal > 0.01f && !string.IsNullOrEmpty(item.BackLabel))
                                 {
                                     int aFg = (int)Math.Round(255 * numA * reveal);
                                     int aSh = (int)Math.Round(txtShadow.A * numA * reveal);
+                                    int aHl = (int)Math.Round(txtHalo.A * numA * reveal);
                                     string bl = item.BackLabel;
                                     bool hasCjk = Regex.IsMatch(bl, @"[\u4e00-\u9fff]");
-                                    float bSize = hasCjk ? (bl.Length >= 4 ? (float)Math.Round(7.8f * scale) : (float)Math.Round(8.4f * scale)) : (float)Math.Round(9.4f * scale);
-                                    FontFamily bFam = hasCjk ? LabelFamily : NumFamily;
-                                    FontStyle bSty = (!hasCjk && !NumUsesPrivate && !bFam.Name.Equals("Bahnschrift", StringComparison.OrdinalIgnoreCase)) ? FontStyle.Bold : FontStyle.Regular;
+                                    float bSize = hasCjk ? (bl.Length >= 4 ? (float)Math.Round(8.0f * scale) : (float)Math.Round(8.6f * scale)) : (float)Math.Round(9.6f * scale);
+                                    FontFamily bFam = hasCjk ? nameFam : NumFamily;
+                                    FontStyle bSty = (!NumUsesPrivate && !bFam.Name.Equals("Bahnschrift", StringComparison.OrdinalIgnoreCase)) ? FontStyle.Bold : FontStyle.Regular;
                                     Color backCol = dark ? pal[1] : pal[0];
                                     if (!item.IsCharging && !item.IsOffline) backCol = txtPrimary;
                                     using (Font fBack = new Font(bFam, bSize, bSty, GraphicsUnit.Pixel))
                                     using (SolidBrush bb = new SolidBrush(Color.FromArgb(aFg, backCol.R, backCol.G, backCol.B)))
                                     using (SolidBrush bsh = new SolidBrush(Color.FromArgb(aSh, txtShadow.R, txtShadow.G, txtShadow.B)))
+                                    using (SolidBrush bhl = new SolidBrush(Color.FromArgb(aHl, txtHalo.R, txtHalo.G, txtHalo.B)))
                                     {
-                                        DrawCrispText(g, bl, fBack, bb, bsh, rr, sfCenter);
+                                        DrawCrispText(g, bl, fBack, bb, bsh, bhl, rr, sfCenter);
                                     }
                                 }
 
-                                // Device name cleanly centered underneath (soft fade + subtle rise on raindrop reveal)
+                                // Device name cleanly centered underneath (Demibold + crisp anti-contrast halo!)
                                 if (nameA > 0.01)
                                 {
                                     string label = string.IsNullOrEmpty(item.ShortName) ? item.Name : item.ShortName;
                                     int riseY = (int)Math.Round((1.0 - nameA) * 3.0 * scale);
-                                    Rectangle nmRect = new Rectangle((int)Math.Round(cell.X - 4f), (int)(ry + ringPx + Math.Round(5.5f * scale)) + riseY, (int)Math.Round(cell.Width + 8f), (int)Math.Round(16f * scale));
-                                    Color nBase = item.IsOffline ? Color.FromArgb(185, txtName.R, txtName.G, txtName.B) : txtName;
+                                    Rectangle nmRect = new Rectangle((int)Math.Round(cell.X - 4f), (int)(ry + ringPx + Math.Round(5.0f * scale)) + riseY, (int)Math.Round(cell.Width + 8f), (int)Math.Round(17f * scale));
+                                    Color nBase = item.IsOffline ? Color.FromArgb(205, txtName.R, txtName.G, txtName.B) : txtName;
                                     using (SolidBrush nmF = new SolidBrush(Color.FromArgb((int)Math.Round(nBase.A * nameA), nBase.R, nBase.G, nBase.B)))
                                     using (SolidBrush nmSh = new SolidBrush(Color.FromArgb((int)Math.Round(txtShadow.A * nameA), txtShadow.R, txtShadow.G, txtShadow.B)))
-                                        DrawCrispText(g, label, fName, nmF, nmSh, nmRect, sfCenter);
+                                    using (SolidBrush nmHl = new SolidBrush(Color.FromArgb((int)Math.Round(txtHalo.A * nameA), txtHalo.R, txtHalo.G, txtHalo.B)))
+                                        DrawCrispText(g, label, fName, nmF, nmSh, nmHl, nmRect, sfCenter);
                                 }
                             }
                         }
@@ -1918,10 +2005,13 @@ namespace PeripheralBatteryWidget
             return finalBmp;
         }
 
-        static void DrawCrispText(Graphics g, string text, Font font, Brush fg, Brush shadow, Rectangle rect, StringFormat sf)
+        // Tight subtle 4-direction anti-contrast halo + 1px drop shadow so text stays razor-sharp on ANY wallpaper
+        static void DrawCrispText(Graphics g, string text, Font font, Brush fg, Brush shadow, Brush halo, Rectangle rect, StringFormat sf)
         {
-            Rectangle sr = new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height);
-            g.DrawString(text, font, shadow, sr, sf);
+            g.DrawString(text, font, halo, new Rectangle(rect.X - 1, rect.Y, rect.Width, rect.Height), sf);
+            g.DrawString(text, font, halo, new Rectangle(rect.X + 1, rect.Y, rect.Width, rect.Height), sf);
+            g.DrawString(text, font, halo, new Rectangle(rect.X, rect.Y - 1, rect.Width, rect.Height), sf);
+            g.DrawString(text, font, shadow, new Rectangle(rect.X, rect.Y + 1, rect.Width, rect.Height), sf);
             g.DrawString(text, font, fg, rect, sf);
         }
 
@@ -2456,19 +2546,231 @@ namespace PeripheralBatteryWidget
         }
     }
 
+    // Reliable, glare-free frosted glass device detail card shown after hovering a device name for 1.0s
+    class ModernInfoCard : Form
+    {
+        public ModernInfoCard()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TOPMOST | Native.WS_EX_NOACTIVATE | Native.WS_EX_TRANSPARENT;
+                return cp;
+            }
+        }
+
+        public static Bitmap RenderCardBitmap(BatteryItem item, Color accent, DateTime lastUpdate, float scale)
+        {
+            List<KeyValuePair<string, string>> rows = new List<KeyValuePair<string, string>>();
+            if (!string.IsNullOrEmpty(item.BackLabel))
+                rows.Add(new KeyValuePair<string, string>("预计续航", item.BackLabel));
+            if (item.VoltageMv > 0)
+                rows.Add(new KeyValuePair<string, string>("电池电压", string.Format("{0:F2} V", item.VoltageMv / 1000.0)));
+            if (!string.IsNullOrEmpty(item.SubText))
+                rows.Add(new KeyValuePair<string, string>("连接状态", item.SubText));
+            Match mVid = Regex.Match(item.Detail ?? "", @"\(([0-9A-F]{4}:[0-9A-F]{4})\)");
+            if (mVid.Success)
+                rows.Add(new KeyValuePair<string, string>("设备标识", mVid.Groups[1].Value));
+            if (lastUpdate != DateTime.MinValue)
+                rows.Add(new KeyValuePair<string, string>("更新时间", string.Format("{0:HH:mm:ss}", lastUpdate)));
+
+            string title = string.IsNullOrEmpty(item.Name) ? item.ShortName : item.Name;
+            string pctText = item.IsCharging ? (item.Percent + "% 充") : (item.IsOffline ? (item.Percent + "% 休眠") : (item.Percent + "%"));
+
+            float shadowPad = (float)Math.Round(10f * scale);
+            float padX = (float)Math.Round(13f * scale);
+            float padY = (float)Math.Round(10f * scale);
+            float fTitlePx = (float)Math.Round(12.2f * scale);
+            float fRowPx = (float)Math.Round(11.0f * scale);
+            float rowH = (float)Math.Round(19.5f * scale);
+            float headerH = (float)Math.Round(22f * scale);
+            float divH = (float)Math.Round(9f * scale);
+            float dotD = (float)Math.Round(7.2f * scale);
+            float dotGap = (float)Math.Round(7.0f * scale);
+            float minW = (float)Math.Round(172f * scale);
+            float maxContentW = minW - padX * 2f;
+
+            using (Bitmap tmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
+            using (Graphics tg = Graphics.FromImage(tmp))
+            using (Font fTitle = new Font(LiquidGlassRenderer.MenuFamily, fTitlePx, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font fRow = new Font(LiquidGlassRenderer.MenuFamily, fRowPx, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                float hw = dotD + dotGap + tg.MeasureString(title, fTitle).Width + 16f * scale + tg.MeasureString(pctText, fTitle).Width;
+                if (hw > maxContentW) maxContentW = hw;
+                foreach (KeyValuePair<string, string> kv in rows)
+                {
+                    float rw = tg.MeasureString(kv.Key, fRow).Width + 18f * scale + tg.MeasureString(kv.Value, fRow).Width;
+                    if (rw > maxContentW) maxContentW = rw;
+                }
+            }
+
+            float panelW = (float)Math.Ceiling(maxContentW + padX * 2f);
+            float panelH = (float)Math.Ceiling(padY * 2f + headerH + (rows.Count > 0 ? divH + rows.Count * rowH : 0f));
+            int bmpW = (int)Math.Ceiling(panelW + shadowPad * 2f);
+            int bmpH = (int)Math.Ceiling(panelH + shadowPad * 2f);
+            RectangleF panel = new RectangleF(shadowPad, shadowPad, panelW, panelH);
+
+            const int ss = 2;
+            Bitmap finalBmp = new Bitmap(bmpW, bmpH, PixelFormat.Format32bppArgb);
+            using (Bitmap hi = new Bitmap(bmpW * ss, bmpH * ss, PixelFormat.Format32bppArgb))
+            using (Graphics gr = Graphics.FromImage(hi))
+            {
+                gr.SmoothingMode = SmoothingMode.AntiAlias;
+                gr.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gr.Clear(Color.Transparent);
+
+                RectangleF pHi = new RectangleF(panel.X * ss, panel.Y * ss, panel.Width * ss, panel.Height * ss);
+                float radHi = 9.5f * scale * ss;
+
+                int[] shAlpha = new int[] { 7, 11, 16, 22 };
+                float[] shExp = new float[] { 7.5f, 4.6f, 2.4f, 0.9f };
+                float[] shOff = new float[] { 3.2f, 2.1f, 1.2f, 0.5f };
+                for (int s = 0; s < shAlpha.Length; s++)
+                {
+                    float e = shExp[s] * scale * ss;
+                    float o = shOff[s] * scale * ss;
+                    RectangleF sr = new RectangleF(pHi.X - e, pHi.Y - e * 0.4f + o, pHi.Width + e * 2f, pHi.Height + e * 1.4f);
+                    using (GraphicsPath sp = ModernPopupMenu.RoundedRect(sr, radHi + e * 0.5f))
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(shAlpha[s], 15, 23, 42)))
+                        gr.FillPath(sb, sp);
+                }
+
+                // Soft matte pearl-mist glass matching the tray menu aesthetic
+                using (GraphicsPath pp = ModernPopupMenu.RoundedRect(pHi, radHi))
+                {
+                    using (LinearGradientBrush bg = new LinearGradientBrush(pHi,
+                        Color.FromArgb(240, 226, 230, 236), Color.FromArgb(244, 214, 219, 227), 90f))
+                        gr.FillPath(bg, pp);
+                    using (Pen innerHi = new Pen(Color.FromArgb(120, 255, 255, 255), 0.9f * scale * ss))
+                        gr.DrawPath(innerHi, pp);
+                }
+                using (GraphicsPath ppOut = ModernPopupMenu.RoundedRect(new RectangleF(pHi.X - 0.45f * ss, pHi.Y - 0.45f * ss, pHi.Width + 0.9f * ss, pHi.Height + 0.9f * ss), radHi + 0.45f * ss))
+                using (Pen outerPen = new Pen(Color.FromArgb(38, 15, 23, 42), 0.85f * scale * ss))
+                    gr.DrawPath(outerPen, ppOut);
+
+                // Status dot on title row
+                float dotX = (panel.X + padX) * ss;
+                float dotY = (panel.Y + padY + (headerH - dotD) * 0.5f) * ss;
+                using (SolidBrush db = new SolidBrush(accent))
+                    gr.FillEllipse(db, dotX, dotY, dotD * ss, dotD * ss);
+
+                // Hairline separator between header and metric rows
+                if (rows.Count > 0)
+                {
+                    float sy = (panel.Y + padY + headerH + divH * 0.5f) * ss;
+                    using (Pen sep = new Pen(Color.FromArgb(28, 15, 23, 42), 0.9f * ss))
+                        gr.DrawLine(sep, (panel.X + padX) * ss, sy, (panel.Right - padX) * ss, sy);
+                }
+
+                using (Graphics g = Graphics.FromImage(finalBmp))
+                {
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.Clear(Color.Transparent);
+                    g.DrawImage(hi, new Rectangle(0, 0, bmpW, bmpH), new Rectangle(0, 0, hi.Width, hi.Height), GraphicsUnit.Pixel);
+
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                    g.TextContrast = 0;
+
+                    using (Font fTitle = new Font(LiquidGlassRenderer.MenuFamily, fTitlePx, FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (Font fRow = new Font(LiquidGlassRenderer.MenuFamily, fRowPx, FontStyle.Regular, GraphicsUnit.Pixel))
+                    using (SolidBrush ink = new SolidBrush(Color.FromArgb(248, 28, 32, 38)))
+                    using (SolidBrush muted = new SolidBrush(Color.FromArgb(175, 51, 60, 74)))
+                    using (StringFormat sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    using (StringFormat sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        float tx = panel.X + padX + dotD + dotGap;
+                        RectangleF hdrL = new RectangleF(tx, panel.Y + padY, panel.Width - padX * 2f - dotD - dotGap, headerH);
+                        RectangleF hdrR = new RectangleF(panel.X + padX, panel.Y + padY, panel.Width - padX * 2f, headerH);
+                        g.DrawString(title, fTitle, ink, hdrL, sfL);
+                        g.DrawString(pctText, fTitle, ink, hdrR, sfR);
+
+                        float y = panel.Y + padY + headerH + divH;
+                        foreach (KeyValuePair<string, string> kv in rows)
+                        {
+                            RectangleF rr = new RectangleF(panel.X + padX, y, panel.Width - padX * 2f, rowH);
+                            g.DrawString(kv.Key, fRow, muted, rr, sfL);
+                            g.DrawString(kv.Value, fRow, ink, rr, sfR);
+                            y += rowH;
+                        }
+                    }
+                }
+            }
+            return finalBmp;
+        }
+
+        public void ShowForRect(BatteryItem item, Color accent, DateTime lastUpdate, Rectangle anchorScreenRect, float scale)
+        {
+            using (Bitmap bmp = RenderCardBitmap(item, accent, lastUpdate, scale))
+            {
+                int sp = (int)Math.Round(10f * scale);
+                Rectangle wa = Screen.FromRectangle(anchorScreenRect).WorkingArea;
+                int x = anchorScreenRect.Left + (anchorScreenRect.Width - bmp.Width) / 2;
+                int y = anchorScreenRect.Bottom + (int)Math.Round(4f * scale) - sp;
+                if (y + bmp.Height > wa.Bottom + sp)
+                    y = anchorScreenRect.Top - bmp.Height - (int)Math.Round(4f * scale) + sp;
+                if (x + bmp.Width > wa.Right + sp) x = wa.Right - bmp.Width + sp;
+                if (x < wa.Left - sp) x = wa.Left - sp;
+                if (y < wa.Top - sp) y = wa.Top - sp;
+
+                Location = new Point(x, y);
+                Size = bmp.Size;
+                if (!Visible) Show();
+                IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+                IntPtr memDc = Native.CreateCompatibleDC(screenDc);
+                IntPtr hBitmap = IntPtr.Zero, oldBmp = IntPtr.Zero;
+                try
+                {
+                    hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                    oldBmp = Native.SelectObject(memDc, hBitmap);
+                    Native.SIZE size = new Native.SIZE(bmp.Width, bmp.Height);
+                    Native.POINT srcPt = new Native.POINT(0, 0);
+                    Native.POINT dstPt = new Native.POINT(x, y);
+                    Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION
+                    {
+                        BlendOp = Native.AC_SRC_OVER,
+                        SourceConstantAlpha = 255,
+                        AlphaFormat = Native.AC_SRC_ALPHA
+                    };
+                    Native.UpdateLayeredWindow(Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, Native.ULW_ALPHA);
+                }
+                finally
+                {
+                    Native.ReleaseDC(IntPtr.Zero, screenDc);
+                    if (hBitmap != IntPtr.Zero) { Native.SelectObject(memDc, oldBmp); Native.DeleteObject(hBitmap); }
+                    Native.DeleteDC(memDc);
+                }
+            }
+        }
+    }
+
     class BatteryWidgetForm : Form
     {
         readonly WidgetConfig _cfg;
         readonly NotifyIcon _tray;
         ModernPopupMenu _activeMenu = null;
+        ModernInfoCard _infoCard = null;
         readonly System.Windows.Forms.Timer _pollTimer;
         readonly System.Windows.Forms.Timer _debounceTimer;
         readonly System.Windows.Forms.Timer _animTimer;
         readonly System.Windows.Forms.Timer _hoverDwellTimer;
-        readonly ToolTip _tip;
+        readonly System.Windows.Forms.Timer _detailDwellTimer;
 
         List<BatteryItem> _items = new List<BatteryItem>();
         List<RectangleF> _cellRects = new List<RectangleF>();
+        List<RectangleF> _nameRects = new List<RectangleF>();
         readonly Dictionary<string, AnimState> _anims = new Dictionary<string, AnimState>();
         const double SpringStiffness = 180.0;      // critically damped ~0.78 for subtle tactile settle
         const double SpringDamping = 21.0;
@@ -2481,9 +2783,10 @@ namespace PeripheralBatteryWidget
         bool _pendingRescan = false;
         bool _isDragging = false;
         bool _dragMoved = false;
+        bool _cachedIsDark = true;
         Point _dragStartCursor, _dragStartWin;
         int _hoverIdx = -1;
-        string _lastTipText = "";
+        int _hoverNameIdx = -1;
         DateTime _lastUpdate = DateTime.MinValue;
         IntPtr _lastTrayIcon = IntPtr.Zero;
         Icon _lastTrayIconObj = null;
@@ -2497,8 +2800,6 @@ namespace PeripheralBatteryWidget
             Text = "外设电量";
 
             using (Graphics g = CreateGraphics()) _scale = Math.Max(1.0f, g.DpiX / 96.0f);
-
-            _tip = new ToolTip { InitialDelay = 260, ReshowDelay = 100, AutoPopDelay = 10000 };
 
             // All menu options live exclusively on the system tray icon (NO desktop right-click menu)
             _tray = new NotifyIcon { Text = "外设电量", Visible = true };
@@ -2515,6 +2816,7 @@ namespace PeripheralBatteryWidget
                 _cfg.Y = wa.Top + (int)(18 * _scale);
             }
             Location = new Point(_cfg.X, _cfg.Y);
+            RefreshWallpaperContrast();
 
             _debounceTimer = new System.Windows.Forms.Timer { Interval = 1500 };
             _debounceTimer.Tick += delegate { _debounceTimer.Stop(); TriggerRefresh(); };
@@ -2541,6 +2843,35 @@ namespace PeripheralBatteryWidget
                     if (!_animTimer.Enabled) _animTimer.Start();
                 }
             };
+
+            // 1.0s hover dwell timer strictly over the device NAME label to show crisp detail card
+            _detailDwellTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _detailDwellTimer.Tick += delegate
+            {
+                _detailDwellTimer.Stop();
+                if (_hoverNameIdx >= 0 && _hoverNameIdx < _items.Count && _hoverNameIdx < _nameRects.Count && !_isDragging)
+                {
+                    BatteryItem it = _items[_hoverNameIdx];
+                    Color accent = LiquidGlassRenderer.GetAccentColor(it, _cfg.Theme);
+                    RectangleF nr = _nameRects[_hoverNameIdx];
+                    Rectangle anchor = new Rectangle(Left + (int)Math.Round(nr.X), Top + (int)Math.Round(nr.Y), (int)Math.Round(nr.Width), (int)Math.Round(nr.Height));
+                    if (_infoCard == null || _infoCard.IsDisposed) _infoCard = new ModernInfoCard();
+                    _infoCard.ShowForRect(it, accent, _lastUpdate, anchor, _scale);
+                }
+            };
+        }
+
+        void RefreshWallpaperContrast()
+        {
+            Rectangle r = new Rectangle(Left, Top, Math.Max(80, Width), Math.Max(64, Height));
+            _cachedIsDark = _cfg.ResolveIsDarkBehindRect(r);
+        }
+
+        void HideInfoCard()
+        {
+            _detailDwellTimer.Stop();
+            if (_infoCard != null && !_infoCard.IsDisposed && _infoCard.Visible)
+                _infoCard.Hide();
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -2591,6 +2922,18 @@ namespace PeripheralBatteryWidget
                     if (_debounceTimer != null) { _debounceTimer.Stop(); _debounceTimer.Start(); }
                 }
             }
+            else if (m.Msg == Native.WM_SETTINGCHANGE)
+            {
+                // Immediately re-sample wallpaper luminance when user changes desktop wallpaper or theme!
+                int spi = m.WParam.ToInt32();
+                if (spi == Native.SPI_SETDESKWALLPAPER || spi == 0)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!IsDisposed) { RefreshWallpaperContrast(); RenderLayered(); }
+                    }));
+                }
+            }
             base.WndProc(ref m);
         }
 
@@ -2599,6 +2942,7 @@ namespace PeripheralBatteryWidget
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Left)
             {
+                HideInfoCard();
                 _isDragging = true; _dragMoved = false; _dragStartCursor = Cursor.Position; _dragStartWin = Location; Capture = true;
             }
         }
@@ -2619,6 +2963,18 @@ namespace PeripheralBatteryWidget
             int idx = -1;
             for (int i = 0; i < _cellRects.Count; i++)
                 if (_cellRects[i].Contains(e.Location)) { idx = i; break; }
+
+            int nameIdx = -1;
+            for (int i = 0; i < _nameRects.Count; i++)
+                if (_nameRects[i].Contains(e.Location)) { nameIdx = i; break; }
+
+            if (nameIdx != _hoverNameIdx)
+            {
+                _hoverNameIdx = nameIdx;
+                HideInfoCard();
+                if (nameIdx >= 0 && nameIdx < _items.Count)
+                    _detailDwellTimer.Start();
+            }
 
             if (idx != _hoverIdx)
             {
@@ -2644,11 +3000,6 @@ namespace PeripheralBatteryWidget
                 }
                 RenderLayered();
             }
-
-            string tipText = (idx >= 0 && idx < _items.Count)
-                ? (_items[idx].Detail + (_lastUpdate == DateTime.MinValue ? "" : string.Format("\n更新于 {0:HH:mm:ss}（每小时自动刷新）", _lastUpdate)))
-                : "双击立即刷新（设置请右键系统托盘图标）";
-            if (tipText != _lastTipText) { _lastTipText = tipText; _tip.SetToolTip(this, tipText); }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -2662,7 +3013,9 @@ namespace PeripheralBatteryWidget
                 {
                     ClampToWorkingArea();
                     _cfg.X = Location.X; _cfg.Y = Location.Y; _cfg.Save();
+                    RefreshWallpaperContrast();
                     ApplyPinMode();
+                    RenderLayered();
                 }
             }
         }
@@ -2671,6 +3024,8 @@ namespace PeripheralBatteryWidget
         {
             base.OnMouseLeave(e);
             _hoverDwellTimer.Stop();
+            _hoverNameIdx = -1;
+            HideInfoCard();
             if (_backReveal > 0f || _backRevealTarget > 0f)
             {
                 _backRevealTarget = 0f;
@@ -2686,6 +3041,7 @@ namespace PeripheralBatteryWidget
             if (e.Button != MouseButtons.Left) return;
 
             // Snap back to numeric percentage so the linear 100% animation is crystal clear
+            HideInfoCard();
             _hoverDwellTimer.Stop();
             _backReveal = 0f;
             _backRevealTarget = 0f;
@@ -3069,7 +3425,7 @@ namespace PeripheralBatteryWidget
         void RenderLayered()
         {
             if (!IsHandleCreated) return;
-            using (Bitmap bmp = LiquidGlassRenderer.Render(_items, _cfg.ResolveSystemIsDark(), _cfg.Theme, _scale, _hoverIdx, _isRefreshing, _anims, _backId, _backReveal, out _cellRects))
+            using (Bitmap bmp = LiquidGlassRenderer.Render(_items, _cachedIsDark, _cfg.Theme, _scale, _hoverIdx, _isRefreshing, _anims, _backId, _backReveal, out _cellRects, out _nameRects))
             {
                 Size = bmp.Size;
                 IntPtr screenDc = Native.GetDC(IntPtr.Zero);
@@ -3211,12 +3567,12 @@ namespace PeripheralBatteryWidget
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            _pollTimer.Stop(); _debounceTimer.Stop(); _animTimer.Stop(); _hoverDwellTimer.Stop();
+            _pollTimer.Stop(); _debounceTimer.Stop(); _animTimer.Stop(); _hoverDwellTimer.Stop(); _detailDwellTimer.Stop();
+            if (_infoCard != null && !_infoCard.IsDisposed) { _infoCard.Close(); _infoCard.Dispose(); _infoCard = null; }
             if (_activeMenu != null && !_activeMenu.IsDisposed) { _activeMenu.CloseTree(); _activeMenu = null; }
             _tray.Visible = false; _tray.Dispose();
             if (_lastTrayIconObj != null) _lastTrayIconObj.Dispose();
             if (_lastTrayIcon != IntPtr.Zero) Native.DestroyIcon(_lastTrayIcon);
-            _tip.Dispose();
             base.OnFormClosing(e);
         }
     }
